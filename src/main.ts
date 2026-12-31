@@ -5,6 +5,7 @@ import {
   getSessionMessages,
   type SDKUserMessage,
   type PermissionResult,
+  type PermissionMode,
   type ElicitationResult,
   type Query,
 } from '@anthropic-ai/claude-agent-sdk';
@@ -15,6 +16,9 @@ import { dirname, join, isAbsolute } from 'node:path';
 import { homedir } from 'node:os';
 
 const path = process.env.CLAUDE_APP_SERVER_SOCKET ?? join(homedir(), '.claude-app-server', 'server.sock');
+const allowBypass = process.env.CLAUDE_APP_SERVER_ALLOW_BYPASS === '1';
+const permissionModes: PermissionMode[] = ['default', 'acceptEdits', 'plan', 'dontAsk', 'auto'];
+if (allowBypass) permissionModes.push('bypassPermissions');
 const maxBytes = 32 * 1024 * 1024;
 type Request = { id?: string | number; method: string; params?: any };
 type Event = { jsonrpc: '2.0'; method: 'session/event'; params: Record<string, unknown> };
@@ -22,6 +26,9 @@ type Session = {
   id: string;
   cwd: string;
   model?: string;
+  effort?: string;
+  permissionMode?: PermissionMode;
+  fast?: boolean;
   lastActivity: number;
   busy: boolean;
   seq: number;
@@ -100,6 +107,7 @@ function start(cwd: string, id: string, resume: boolean, history: unknown[], mod
       options: {
         cwd,
         includePartialMessages: true,
+        ...(allowBypass && { allowDangerouslySkipPermissions: true }),
         ...(process.env.CLAUDE_CODE_EXECUTABLE && {
           pathToClaudeCodeExecutable: process.env.CLAUDE_CODE_EXECUTABLE,
         }),
@@ -162,7 +170,13 @@ function start(cwd: string, id: string, resume: boolean, history: unknown[], mod
           session.busy = session.activeMessages.size > 0;
           session.lastActivity = Date.now();
         }
-        if (message.type === 'system' && message.subtype === 'init') session.model = message.model;
+        if (message.type === 'system' && message.subtype === 'init') {
+          session.model = message.model;
+          session.permissionMode = message.permissionMode;
+          if (message.fast_mode_state) session.fast = message.fast_mode_state !== 'off';
+        }
+        if (message.type === 'system' && message.subtype === 'status' && message.permissionMode)
+          session.permissionMode = message.permissionMode;
         publish(session, 'message', { message, ...(message.type === 'result' && { busy: session.busy }) });
       }
     } catch (error) {
@@ -215,12 +229,25 @@ async function handle(socket: Socket, method: string, params: any, requestId?: s
     const cwd = directory(params.cwd);
     const active = sessions.get(params.sessionId);
     if (active && active.cwd !== cwd) return fail(-32002, 'Session directory mismatch');
-    return {
-      messages:
-        active && params.full !== true
-          ? active.history
-          : await getSessionMessages(params.sessionId, { dir: cwd, includeSystemMessages: true }),
-    };
+    const running = !!(active?.busy || active?.pending.size);
+    if (params.limit !== undefined && running && params.cursor === undefined)
+      return { active: true, messages: [] };
+    const messages = active && params.full !== true ? active.history :
+      await getSessionMessages(params.sessionId, { dir: cwd, includeSystemMessages: true });
+    if (params.limit === undefined) return { messages };
+    const end = params.cursor === undefined ? messages.length : Number(params.cursor);
+    if (!Number.isSafeInteger(end) || end < 0 || end > messages.length ||
+        !Number.isSafeInteger(params.limit) || params.limit < 1 || params.limit > 200)
+      return fail(-32602, 'Invalid history window');
+    // Keep a tool invocation and its result in the same replay batch.
+    let start = Math.max(0, end - params.limit);
+    while (start > 0) {
+      const message: any = messages[start];
+      const content = message?.message?.content;
+      if (message?.type === 'user' && (!Array.isArray(content) || !content.some((b: any) => b.type === 'tool_result'))) break;
+      start--;
+    }
+    return { messages: messages.slice(start, end), ...(start && { nextCursor: String(start) }) };
   }
   if (method === 'session/start' || method === 'session/resume') {
     const cwd = directory(params.cwd);
@@ -259,6 +286,9 @@ async function handle(socket: Socket, method: string, params: any, requestId?: s
       'session/interrupt',
       'session/models',
       'session/setModel',
+      'session/setEffort',
+      'session/setPermissionMode',
+      'session/setFastMode',
       'permission/respond',
       'session/close',
     ].includes(method)
@@ -266,7 +296,7 @@ async function handle(socket: Socket, method: string, params: any, requestId?: s
     return fail(-32601, 'Unknown method');
   const session = sessions.get(params.sessionId);
   if (!session) return fail(-32001, 'Session not found');
-  session.lastActivity = Date.now();
+  if (method !== 'session/subscribe' && method !== 'session/models') session.lastActivity = Date.now();
   switch (method) {
     case 'session/subscribe': {
       const after = params.after;
@@ -319,8 +349,39 @@ async function handle(socket: Socket, method: string, params: any, requestId?: s
       const receipt = await session.query.interrupt();
       return receipt ?? {};
     }
-    case 'session/models':
-      return { models: await session.query.supportedModels(), currentModel: session.model };
+    case 'session/models': {
+      const init = await session.query.initializationResult();
+      return { models: await session.query.supportedModels(), currentModel: session.model, effort: session.effort ?? null,
+        permissionModes, permissionMode: session.permissionMode ?? 'default',
+        fast: session.fast ?? (init.fast_mode_state === 'on'), fastDisabled: !!init.fast_mode_disabled_reason };
+    }
+    case 'session/setPermissionMode': {
+      if (session.busy) return fail(-32002, 'Session busy');
+      if (!permissionModes.includes(params.mode)) return fail(-32602, 'Unsupported permission mode');
+      const result = await session.query.setPermissionMode(params.mode);
+      session.permissionMode = result?.mode ?? params.mode;
+      return { mode: session.permissionMode };
+    }
+    case 'session/setFastMode': {
+      if (session.busy) return fail(-32002, 'Session busy');
+      const model = (await session.query.supportedModels()).find((m) => m.value === (session.model ?? 'default'));
+      if (typeof params.fast !== 'boolean' || (params.fast &&
+          (!model?.supportsFastMode || (await session.query.initializationResult()).fast_mode_disabled_reason)))
+        return fail(-32602, 'Unsupported fast mode');
+      await session.query.applyFlagSettings({ fastMode: params.fast });
+      session.fast = params.fast;
+      return {};
+    }
+    case 'session/setEffort': {
+      if (session.busy) return fail(-32002, 'Session busy');
+      const model = (await session.query.supportedModels()).find((m) => m.value === (session.model ?? 'default'));
+      const level = params.effort;
+      if (level !== null && (typeof level !== 'string' || !model?.supportedEffortLevels?.some((v) => v === level)))
+        return fail(-32602, 'Unsupported reasoning effort');
+      await session.query.applyFlagSettings({ effortLevel: params.effort });
+      session.effort = level ?? undefined;
+      return {};
+    }
     case 'session/setModel':
       await session.query.setModel(params.model);
       session.model = params.model;
@@ -338,7 +399,7 @@ async function handle(socket: Socket, method: string, params: any, requestId?: s
       return {};
     }
     case 'session/close':
-      if (session.busy) return fail(-32002, 'Session busy');
+      if (session.busy || session.pending.size) return fail(-32002, 'Session busy');
       sessions.delete(session.id);
       session.closeInput();
       session.query.close();
@@ -405,7 +466,7 @@ function serve() {
     socket.on('close', () => {
       connections.delete(socket);
       for (const session of sessions.values()) {
-        if (session.sockets.delete(socket)) session.lastActivity = Date.now();
+        session.sockets.delete(socket);
       }
     });
     socket.on('error', () => {});
