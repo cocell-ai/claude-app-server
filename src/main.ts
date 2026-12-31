@@ -1,0 +1,494 @@
+#!/usr/bin/env node
+import {
+  query,
+  listSessions,
+  getSessionMessages,
+  type SDKUserMessage,
+  type PermissionResult,
+  type ElicitationResult,
+  type Query,
+} from '@anthropic-ai/claude-agent-sdk';
+import { randomUUID } from 'node:crypto';
+import { createServer, connect, type Socket } from 'node:net';
+import { mkdirSync, statSync, lstatSync, unlinkSync, chmodSync, realpathSync } from 'node:fs';
+import { dirname, join, isAbsolute } from 'node:path';
+import { homedir } from 'node:os';
+
+const path = process.env.CLAUDE_APP_SERVER_SOCKET ?? join(homedir(), '.claude-app-server', 'server.sock');
+const maxBytes = 32 * 1024 * 1024;
+type Request = { id?: string | number; method: string; params?: any };
+type Event = { jsonrpc: '2.0'; method: 'session/event'; params: Record<string, unknown> };
+type Session = {
+  id: string;
+  cwd: string;
+  model?: string;
+  lastActivity: number;
+  busy: boolean;
+  seq: number;
+  bytes: number;
+  events: Event[];
+  sockets: Set<Socket>;
+  requests: Set<string>;
+  history: unknown[];
+  sentMessages: Set<string>;
+  activeMessages: Set<string>;
+  pending: Map<string, { permission: object; kind: 'permission' | 'elicitation';
+    resolve: (value: any) => void }>;
+  push: (message: SDKUserMessage) => void;
+  closeInput: () => void;
+  query: Query;
+};
+const sessions = new Map<string, Session>();
+const starting = new Map<string, Promise<Session>>();
+function send(socket: Socket, value: unknown) {
+  if (socket.destroyed) return;
+  const data = JSON.stringify(value) + '\n';
+  if (socket.writableLength + Buffer.byteLength(data) > maxBytes) socket.destroy();
+  else socket.write(data);
+}
+function publish(session: Session, type: string, data: object) {
+  const event: Event = {
+    jsonrpc: '2.0',
+    method: 'session/event',
+    params: { sessionId: session.id, seq: ++session.seq, type, ...data },
+  };
+  const size = Buffer.byteLength(JSON.stringify(event));
+  session.events.push(event);
+  session.bytes += size;
+  while (session.bytes > maxBytes && session.events.length)
+    session.bytes -= Buffer.byteLength(JSON.stringify(session.events.shift()));
+  for (const socket of session.sockets) send(socket, event);
+}
+function start(cwd: string, id: string, resume: boolean, history: unknown[], model?: string) {
+  let wake: (() => void) | undefined;
+  const queue: SDKUserMessage[] = [];
+  let closed = false;
+  async function* input() {
+    while (!closed) {
+      if (!queue.length)
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+        });
+      while (queue.length) yield queue.shift()!;
+    }
+  }
+  const session: Session = {
+    id,
+    cwd,
+    history,
+    model,
+    lastActivity: Date.now(),
+    busy: false,
+    seq: 0,
+    bytes: 0,
+    events: [],
+    sockets: new Set(),
+    requests: new Set(),
+    sentMessages: new Set(),
+    activeMessages: new Set(),
+    pending: new Map(),
+    push(message: SDKUserMessage) {
+      queue.push(message);
+      wake?.();
+    },
+    closeInput() {
+      closed = true;
+      wake?.();
+    },
+    query: query({
+      prompt: input(),
+      options: {
+        cwd,
+        includePartialMessages: true,
+        ...(process.env.CLAUDE_CODE_EXECUTABLE && {
+          pathToClaudeCodeExecutable: process.env.CLAUDE_CODE_EXECUTABLE,
+        }),
+        ...(model && { model }),
+        ...(resume ? { resume: id } : { sessionId: id }),
+        canUseTool: (toolName, input, options) =>
+          new Promise<PermissionResult>((resolve) => {
+            const permissionId = randomUUID();
+            const permission = { permissionId, toolName, input, toolUseId: options.toolUseID,
+              title: options.title, blockedPath: options.blockedPath, decisionReason: options.decisionReason,
+              agentId: options.agentID, description: options.description,
+              suggestions: options.suppressAlwaysAllowRule || options.autoModeUnchecked ? [] :
+                options.suggestions?.filter((item) => item.destination === 'session') };
+            session.pending.set(permissionId, { permission, kind: 'permission', resolve });
+            publish(session, 'permission', { permission });
+            const cancel = () => {
+              if (!session.pending.delete(permissionId)) return;
+              publish(session, 'permission_end', { permissionId });
+              resolve({ behavior: 'deny', message: 'Request cancelled' });
+            };
+            if (options.signal.aborted) cancel();
+            else options.signal.addEventListener('abort', cancel, { once: true });
+          }),
+        onElicitation: (request, options) =>
+          new Promise<ElicitationResult>((resolve) => {
+            const permissionId = randomUUID();
+            const permission = { permissionId, kind: 'elicitation', request };
+            session.pending.set(permissionId, { permission, kind: 'elicitation', resolve });
+            publish(session, 'permission', { permission });
+            const cancel = () => {
+              if (!session.pending.delete(permissionId)) return;
+              publish(session, 'permission_end', { permissionId });
+              resolve({ action: 'cancel' });
+            };
+            if (options.signal.aborted) cancel();
+            else options.signal.addEventListener('abort', cancel, { once: true });
+          }),
+      },
+    }),
+  };
+  sessions.set(id, session);
+  void (async () => {
+    try {
+      for await (const message of session.query) {
+        if (message.type === 'user' && message.uuid && session.sentMessages.has(message.uuid)) {
+          session.sentMessages.delete(message.uuid);
+          continue;
+        }
+        if (message.type === 'result') {
+          const messageIds = message.user_message_uuids ?? (message.user_message_uuid ? [message.user_message_uuid] : undefined);
+          if (messageIds) {
+            for (const uuid of messageIds) {
+              session.activeMessages.delete(uuid);
+              session.sentMessages.delete(uuid);
+            }
+          } else {
+            session.activeMessages.clear();
+            session.sentMessages.clear();
+          }
+          session.busy = session.activeMessages.size > 0;
+          session.lastActivity = Date.now();
+        }
+        if (message.type === 'system' && message.subtype === 'init') session.model = message.model;
+        publish(session, 'message', { message, ...(message.type === 'result' && { busy: session.busy }) });
+      }
+    } catch (error) {
+      session.busy = false;
+      publish(session, 'error', { message: error instanceof Error ? error.message : 'Agent failed' });
+    } finally {
+      if (session.busy) publish(session, 'error', { message: 'Agent ended before the turn finished' });
+      session.closeInput();
+      if (sessions.get(id) === session) sessions.delete(id);
+      for (const pending of session.pending.values())
+        pending.resolve(pending.kind === 'elicitation' ? { action: 'cancel' } : { behavior: 'deny', message: 'Session closed' });
+      session.pending.clear();
+    }
+  })();
+  return session;
+}
+function fail(code: number, message: string): never {
+  throw Object.assign(new Error(message), { code });
+}
+function directory(cwd: unknown) {
+  if (typeof cwd !== 'string' || !isAbsolute(cwd)) return fail(-32602, 'Expected absolute cwd');
+  const resolved = realpathSync(cwd);
+  if (!statSync(resolved).isDirectory()) return fail(-32602, 'Expected a directory');
+  return resolved;
+}
+async function handle(socket: Socket, method: string, params: any, requestId?: string | number) {
+  if (!params || typeof params !== 'object') return fail(-32602, 'Expected parameters');
+  if (method === 'session/list') {
+    const cwd = directory(params.cwd);
+    const offset = params.cursor === undefined ? 0 : Number(params.cursor);
+    if (!Number.isSafeInteger(offset) || offset < 0) return fail(-32602, 'Invalid cursor');
+    const entries = await listSessions({ dir: cwd, includeWorktrees: false, offset, limit: 101 });
+    return {
+      sessions: entries
+        .slice(0, 100)
+        .map((item) => ({
+          sessionId: item.sessionId,
+          title: item.customTitle || item.summary,
+          updatedAt: new Date(item.lastModified).toISOString(),
+        })),
+      ...(entries.length > 100 && { nextCursor: String(offset + 100) }),
+    };
+  }
+  if (method === 'session/history') {
+    const cwd = directory(params.cwd);
+    const active = sessions.get(params.sessionId);
+    if (active && active.cwd !== cwd) return fail(-32002, 'Session directory mismatch');
+    return {
+      messages:
+        active && params.full !== true
+          ? active.history
+          : await getSessionMessages(params.sessionId, { dir: cwd, includeSystemMessages: true }),
+    };
+  }
+  if (method === 'session/start' || method === 'session/resume') {
+    const cwd = directory(params.cwd);
+    const id = method === 'session/start' ? randomUUID() : params.sessionId;
+    if (typeof id !== 'string' || !id) return fail(-32602, 'Invalid session ID');
+    const existing = sessions.get(id);
+    if (existing) {
+      if (existing.cwd !== cwd) return fail(-32002, 'Session directory mismatch');
+      return { sessionId: id };
+    }
+    let pending = starting.get(id);
+    if (!pending) {
+      pending = (async () => {
+        if (method === 'session/resume') {
+          const known = await listSessions({ dir: cwd, includeWorktrees: false });
+          if (!known.some((item) => item.sessionId === id)) return fail(-32001, 'Session not found');
+        }
+        const history =
+          method === 'session/resume'
+            ? await getSessionMessages(id, { dir: cwd, includeSystemMessages: true })
+            : [];
+        return start(cwd, id, method === 'session/resume', history, params.model);
+      })();
+      starting.set(id, pending);
+      void pending.finally(() => starting.delete(id)).catch(() => {});
+    }
+    const created = await pending;
+    if (created.cwd !== cwd) return fail(-32002, 'Session directory mismatch');
+    return { sessionId: id };
+  }
+  if (
+    ![
+      'session/subscribe',
+      'session/send',
+      'session/steer',
+      'session/interrupt',
+      'session/models',
+      'session/setModel',
+      'permission/respond',
+      'session/close',
+    ].includes(method)
+  )
+    return fail(-32601, 'Unknown method');
+  const session = sessions.get(params.sessionId);
+  if (!session) return fail(-32001, 'Session not found');
+  session.lastActivity = Date.now();
+  switch (method) {
+    case 'session/subscribe': {
+      const after = params.after;
+      if (after !== undefined && (!Number.isSafeInteger(after) || after < 0 || after > session.seq))
+        return fail(-32602, 'Invalid sequence');
+      const firstSeq = Number(session.events[0]?.params.seq ?? session.seq + 1);
+      if (after !== undefined && after < firstSeq - 1) return fail(-32003, 'Replay gap');
+      // Queue the response and the replay in the same tick so live events cannot overtake either.
+      const result = {
+        busy: session.busy,
+        firstSeq,
+        lastSeq: session.seq,
+        pending: [...session.pending.values()].map((item) => item.permission),
+      };
+      send(socket, { jsonrpc: '2.0', id: requestId, result });
+      if (after !== undefined) {
+        for (const event of session.events) {
+          if (Number(event.params.seq) > after) send(socket, event);
+          if (socket.destroyed) return;
+        }
+      }
+      session.sockets.add(socket);
+      return;
+    }
+    case 'session/send':
+    case 'session/steer': {
+      if (typeof params.requestId !== 'string' || !params.requestId || !params.message || params.message.role !== 'user')
+        return fail(-32602, 'Invalid message');
+      if (session.requests.has(params.requestId)) return { accepted: true };
+      if (method === 'session/send' && session.busy) return fail(-32002, 'Session busy');
+      if (method === 'session/steer' && !session.busy) return fail(-32002, 'Session is idle');
+      const uuid = randomUUID();
+      session.busy = true;
+      session.requests.add(params.requestId);
+      session.activeMessages.add(uuid);
+      const userMessage: SDKUserMessage = {
+        type: 'user',
+        message: params.message,
+        parent_tool_use_id: null,
+        session_id: session.id,
+        uuid,
+        ...(method === 'session/steer' && { priority: 'now' as const }),
+      };
+      session.sentMessages.add(uuid);
+      publish(session, 'message', { message: userMessage });
+      session.push(userMessage);
+      return { accepted: true };
+    }
+    case 'session/interrupt': {
+      const receipt = await session.query.interrupt();
+      return receipt ?? {};
+    }
+    case 'session/models':
+      return { models: await session.query.supportedModels(), currentModel: session.model };
+    case 'session/setModel':
+      await session.query.setModel(params.model);
+      session.model = params.model;
+      return {};
+    case 'permission/respond': {
+      const pending = session.pending.get(params.permissionId);
+      if (!pending) return fail(-32002, 'Permission request unavailable');
+      if (!params.result ||
+          (pending.kind === 'permission' && !['allow', 'deny'].includes(params.result.behavior)) ||
+          (pending.kind === 'elicitation' && !['accept', 'decline', 'cancel'].includes(params.result.action)))
+        return fail(-32602, 'Invalid permission result');
+      session.pending.delete(params.permissionId);
+      pending.resolve(params.result);
+      publish(session, 'permission_end', { permissionId: params.permissionId });
+      return {};
+    }
+    case 'session/close':
+      if (session.busy) return fail(-32002, 'Session busy');
+      sessions.delete(session.id);
+      session.closeInput();
+      session.query.close();
+      return {};
+    default:
+      return fail(-32601, 'Unknown method');
+  }
+}
+function serve() {
+  if (!isAbsolute(path)) throw Error('Socket path must be absolute');
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const dir = lstatSync(dirname(path));
+  if (!dir.isDirectory() || dir.uid !== process.getuid?.() || dir.mode & 0o077)
+    throw Error('Socket directory must be private');
+  const connections = new Set<Socket>();
+  const server = createServer((socket) => {
+    connections.add(socket);
+    let buffer = '';
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk) => {
+      buffer += chunk;
+      if (Buffer.byteLength(buffer) > maxBytes) return socket.destroy();
+      let end: number;
+      while ((end = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, end);
+        buffer = buffer.slice(end + 1);
+        void (async () => {
+          let request: Request;
+          try {
+            request = JSON.parse(line);
+          } catch {
+            send(socket, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+            return;
+          }
+          try {
+            if (
+              !request ||
+              typeof request !== 'object' ||
+              typeof request.method !== 'string' ||
+              (typeof request.id !== 'number' && typeof request.id !== 'string')
+            ) {
+              send(socket, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid request' } });
+              return;
+            }
+            const result = await handle(socket, request.method, request.params, request.id);
+            if (result !== undefined) send(socket, { jsonrpc: '2.0', id: request.id, result });
+          } catch (error) {
+            if (request.id !== undefined)
+              send(socket, {
+                jsonrpc: '2.0',
+                id: request.id,
+                error: {
+                  code:
+                    typeof (error as { code?: unknown }).code === 'number'
+                      ? (error as { code: number }).code
+                      : -32000,
+                  message: error instanceof Error ? error.message : 'Request failed',
+                },
+              });
+          }
+        })();
+      }
+    });
+    socket.on('close', () => {
+      connections.delete(socket);
+      for (const session of sessions.values()) {
+        if (session.sockets.delete(socket)) session.lastActivity = Date.now();
+      }
+    });
+    socket.on('error', () => {});
+  });
+  const reaper = setInterval(() => {
+    for (const session of sessions.values()) {
+      if (
+        !session.busy &&
+        !session.sockets.size &&
+        !session.pending.size &&
+        Date.now() - session.lastActivity >= 30 * 60_000
+      ) {
+        session.closeInput();
+        session.query.close();
+      }
+    }
+  }, 60_000);
+  reaper.unref();
+  let retried = false;
+  server.on('error', (error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EADDRINUSE' || retried) {
+      console.error(error.message);
+      process.exitCode = 1;
+      return;
+    }
+    retried = true;
+    const original = lstatSync(path, { throwIfNoEntry: false });
+    if (!original?.isSocket() || original.uid !== process.getuid?.()) {
+      console.error('Socket ownership mismatch');
+      process.exitCode = 1;
+      return;
+    }
+    const probe = connect(path);
+    probe.once('connect', () => {
+      probe.destroy();
+      console.error('Claude app server already running');
+      process.exitCode = 1;
+    });
+    probe.once('error', (cause: NodeJS.ErrnoException) => {
+      if (cause.code !== 'ECONNREFUSED') {
+        console.error(cause.message);
+        process.exitCode = 1;
+        return;
+      }
+      try {
+        const stat = lstatSync(path);
+        if (
+          !stat.isSocket() ||
+          stat.uid !== process.getuid?.() ||
+          stat.ino !== original.ino ||
+          stat.dev !== original.dev
+        )
+          throw Error('Socket ownership mismatch');
+        unlinkSync(path);
+        server.listen(path);
+      } catch (failure) {
+        console.error(failure);
+        process.exitCode = 1;
+      }
+    });
+  });
+  server.on('listening', () => {
+    chmodSync(path, 0o600);
+    console.error('Claude app server listening');
+  });
+  server.listen(path);
+  const stop = () => {
+    clearInterval(reaper);
+    for (const session of sessions.values()) {
+      session.closeInput();
+      session.query.close();
+    }
+    for (const socket of connections) socket.destroy();
+    server.close();
+  };
+  process.on('SIGTERM', stop);
+  process.on('SIGINT', stop);
+}
+if (process.argv[2] === 'serve') serve();
+else if (process.argv[2] === 'proxy') {
+  const socket = connect(path);
+  socket.on('error', (error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+  process.stdin.pipe(socket);
+  socket.pipe(process.stdout);
+} else {
+  console.error('Expected serve or proxy');
+  process.exitCode = 2;
+}
