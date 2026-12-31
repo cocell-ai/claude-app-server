@@ -190,6 +190,11 @@ function directory(cwd: unknown) {
 }
 async function handle(socket: Socket, method: string, params: any, requestId?: string | number) {
   if (!params || typeof params !== 'object') return fail(-32602, 'Expected parameters');
+  if (method === 'session/status') {
+    return { sessions: [...sessions.values()].map(({ id, busy, pending }) => ({
+      id, busy, pending: pending.size > 0,
+    })) };
+  }
   if (method === 'session/list') {
     const cwd = directory(params.cwd);
     const offset = params.cursor === undefined ? 0 : Number(params.cursor);
