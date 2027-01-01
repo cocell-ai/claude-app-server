@@ -10,6 +10,8 @@ import {
   type Query,
 } from '@anthropic-ai/claude-agent-sdk';
 import { randomUUID } from 'node:crypto';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createServer, connect, type Socket } from 'node:net';
 import { mkdirSync, statSync, lstatSync, unlinkSync, chmodSync, realpathSync } from 'node:fs';
 import { dirname, join, isAbsolute } from 'node:path';
@@ -24,6 +26,8 @@ type Request = { id?: string | number; method: string; params?: any };
 type Event = { jsonrpc: '2.0'; method: 'session/event'; params: Record<string, unknown> };
 type Session = {
   id: string;
+  readonly pid?: number;
+  head?: string;
   cwd: string;
   model?: string;
   effort?: string;
@@ -66,7 +70,34 @@ function publish(session: Session, type: string, data: object) {
     session.bytes -= Buffer.byteLength(JSON.stringify(session.events.shift()));
   for (const socket of session.sockets) send(socket, event);
 }
-function start(cwd: string, id: string, resume: boolean, history: unknown[], model?: string) {
+// Interactive and SDK processes both appear as "interactive", including idle
+// writers. Only exclude the child we spawned for this exact session.
+const run = promisify(execFile);
+async function checkWriter(id: string, pid?: number) {
+  let entries: { sessionId?: string; pid?: number }[];
+  try {
+    const { stdout } = await run(process.env.CLAUDE_CODE_EXECUTABLE || 'claude', ['agents', '--json'], {
+      timeout: 4000, killSignal: 'SIGKILL',
+    });
+    const rows = JSON.parse(stdout);
+    if (!Array.isArray(rows) || rows.some(e => !e || typeof e.kind !== 'string' ||
+        (e.sessionId !== undefined && typeof e.sessionId !== 'string')))
+      throw Error('Invalid Claude session list');
+    entries = rows;
+  } catch {
+    return fail(-32005, 'Cannot check Claude sessions');
+  }
+  if (entries.some(e => e.sessionId === id && (!pid || e.pid !== pid)))
+    fail(-32004, 'Claude session in use');
+}
+
+type History = Awaited<ReturnType<typeof getSessionMessages>>;
+function head(history: History) {
+  return history.findLast(m => m.type === 'user' || m.type === 'assistant')?.uuid;
+}
+
+function start(cwd: string, id: string, resume: boolean, history: History, model?: string) {
+  let pid: number | undefined;
   let wake: (() => void) | undefined;
   const queue: SDKUserMessage[] = [];
   let closed = false;
@@ -81,6 +112,8 @@ function start(cwd: string, id: string, resume: boolean, history: unknown[], mod
   }
   const session: Session = {
     id,
+    get pid() { return pid; },
+    head: head(history),
     cwd,
     history,
     model,
@@ -107,6 +140,12 @@ function start(cwd: string, id: string, resume: boolean, history: unknown[], mod
       options: {
         cwd,
         includePartialMessages: true,
+        spawnClaudeCodeProcess({ command, args, cwd, env, signal }) {
+          const child = spawn(command, args, { cwd, env, signal, stdio: 'pipe' });
+          pid = child.pid;
+          child.stderr.resume();
+          return child;
+        },
         ...(allowBypass && { allowDangerouslySkipPermissions: true }),
         ...(process.env.CLAUDE_CODE_EXECUTABLE && {
           pathToClaudeCodeExecutable: process.env.CLAUDE_CODE_EXECUTABLE,
@@ -152,6 +191,9 @@ function start(cwd: string, id: string, resume: boolean, history: unknown[], mod
   void (async () => {
     try {
       for await (const message of session.query) {
+        if ((message.type === 'assistant' || message.type === 'user') &&
+            message.parent_tool_use_id == null && message.uuid)
+          session.head = message.uuid;
         if (message.type === 'user' && message.uuid && session.sentMessages.has(message.uuid)) {
           session.sentMessages.delete(message.uuid);
           continue;
@@ -256,6 +298,11 @@ async function handle(socket: Socket, method: string, params: any, requestId?: s
     const existing = sessions.get(id);
     if (existing) {
       if (existing.cwd !== cwd) return fail(-32002, 'Session directory mismatch');
+      // Preserve access to a running turn and its outstanding approvals.
+      if (!existing.busy && !existing.pending.size) {
+        await checkWriter(id, existing.pid);
+        if (sessions.get(id) !== existing) return fail(-32001, 'Session closed');
+      }
       return { sessionId: id };
     }
     let pending = starting.get(id);
@@ -264,6 +311,7 @@ async function handle(socket: Socket, method: string, params: any, requestId?: s
         if (method === 'session/resume') {
           const known = await listSessions({ dir: cwd, includeWorktrees: false });
           if (!known.some((item) => item.sessionId === id)) return fail(-32001, 'Session not found');
+          await checkWriter(id);
         }
         const history =
           method === 'session/resume'
@@ -327,7 +375,20 @@ async function handle(socket: Socket, method: string, params: any, requestId?: s
         return fail(-32602, 'Invalid message');
       if (session.requests.has(params.requestId)) return { accepted: true };
       if (method === 'session/send' && session.busy) return fail(-32002, 'Session busy');
+      await checkWriter(session.id, session.pid);
+      // A CLI can finish and exit between two Web prompts. Its transcript
+      // then advances even though it no longer appears in the live roster.
+      const history = method === 'session/send' && (session.head || session.requests.size)
+        ? await getSessionMessages(session.id, { dir: session.cwd })
+            .catch(() => fail(-32005, 'Cannot check Claude history'))
+        : undefined;
+      // Another RPC may have closed the session or submitted this request
+      // during the checks. Commit acceptance without any further awaits.
+      if (sessions.get(session.id) !== session) return fail(-32001, 'Session closed');
+      if (session.requests.has(params.requestId)) return { accepted: true };
+      if (method === 'session/send' && session.busy) return fail(-32002, 'Session busy');
       if (method === 'session/steer' && !session.busy) return fail(-32002, 'Session is idle');
+      if (history && head(history) !== session.head) return fail(-32006, 'Claude session history changed');
       const uuid = randomUUID();
       session.busy = true;
       session.requests.add(params.requestId);
